@@ -22,7 +22,11 @@ NAME
 SYNOPSIS
     awake on [HOURS] [--display] [--noroot | --allowlidsleep] [--password PW]
     awake off [--password PW]
-    awake status
+    awake off --all
+    awake status [--json]
+    awake hold --for DURATION --owner NAME [--pid PID] [--display]
+    awake release --owner NAME | --all
+    awake holds [--json]
     awake setpw
     awake sudoers
     awake --help | -h | help
@@ -86,6 +90,7 @@ CONFIG
         saver=1         0 = leave the screen saver alone
         dimlid=1        0 = leave the built-in display brightness alone
                         (1: 0 when the lid closes, 50% when it opens)
+        hold_max=12h    longest `awake hold --for` accepted
 
 PASSWORD SOURCES (first match wins)
     1. --password flag
@@ -148,7 +153,33 @@ HOW IT WORKS
           no password; disablesleep asks via sudo).
     Start, stop and restores are logged with timestamps to ~/.awake.log.
 
+HOLDS (FOR PROGRAMS)
+    A hold keeps the Mac from idle-sleeping while a program runs. It needs no
+    password, sudo or Keychain and never touches the session (lock, saver,
+    disablesleep, ~/.awake.pid). One detached `caffeinate -i -s [-d] -t SECS
+    [-w PID]` per hold, so it ends by itself; state in ~/.awake.holds/NAME.json.
+    hold --for DURATION --owner NAME [--pid PID] [--display]
+        DURATION: 90s, 45m, 2h or seconds; required; at most hold_max (config,
+        default 12h). NAME: [A-Za-z0-9._:-]{1,64}. An existing NAME is
+        renewed (new expiry = now + DURATION). --pid: also end when that
+        process exits. --display: also keep the display on.
+    release --owner NAME | --all     idempotent
+    holds [--json]                   one line per hold; JSON: owner, until
+                                     and started (epoch s), pid, display,
+                                     bound_pid
+    status [--json]                  first line unchanged, then `holds: N`
+                                     and the hold lines; JSON: {"session":
+                                     {"on","pid"}, "holds": [...]}
+    off                              ends the session only; holds keep running
+                                     (named in the output). off --all also
+                                     releases every hold.
+    A hold does not set disablesleep: closing the lid can sleep the Mac.
+    Hold exit status: 0 ok; 1 caffeinate failed to start or state write
+    failed; 2 usage. Only a recorded pid with a matching start time and a
+    caffeinate command line is signalled; nothing is killed by name.
+
 FILES
+    ~/.awake.holds/      one NAME.json per hold, and .lock
     ~/.awake.pid         supervisor pid; present only while on
     ~/.awake.bright      brightness helper, compiled with swiftc from
                          brightness.swift next to the script on first `on`
@@ -328,6 +359,142 @@ restore() {   # saver first: needs no password, so it runs even if the lock rest
   local prev; prev=$(cat "$PREVF" 2>/dev/null) || return 0
   lockset "${prev:-300}" >/dev/null; rm -f "$PREVF"; alog "lock: restored delay to ${prev:-300}"
 }
+# --- holds begin: a hold is one detached `caffeinate -i -s [-d] -t SECS [-w PID]`, recorded in ~/.awake.holds/NAME.json.
+# Holds never read or touch the session files above (H-1). A process is signalled only if its recorded pid still has
+# the recorded start time and a caffeinate command line; nothing is ever killed by name.
+HOLDD=$HOME/.awake.holds; HLOCK=$HOLDD/.lock
+hnow() { echo "${AWAKE_NOW:-$(date +%s)}"; }   # AWAKE_NOW: tests only (fake clock)
+hdur() {   # 90s | 45m | 2h | 120 -> seconds
+  local n=${1%[smh]} u
+  case "$n" in ''|*[!0-9]*) return 1 ;; esac
+  [ ${#n} -le 9 ] || return 1
+  u=${1:${#n}}
+  case "$u" in ''|s) echo $((10#$n)) ;; m) echo $((10#$n * 60)) ;; h) echo $((10#$n * 3600)) ;; *) return 1 ;; esac
+}
+hfile() { echo "$HOLDD/$(printf %s "$1" | sed 's/%/%25/g; s/:/%3A/g; s#/#%2F#g').json"; }
+jget() { sed -n "s/.*\"$2\":\"\{0,1\}\([^\",}]*\).*/\1/p" "$1"; }
+hstart() { ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//; s/ *$//'; }
+hlive_pid() {   # $1 pid, $2 recorded start time: still our caffeinate?
+  [ -n "$1" ] && [ "$(hstart "$1")" = "$2" ] && ps -o command= -p "$1" 2>/dev/null | grep -qE '^(/usr/bin/)?caffeinate -i -s'
+}
+hlive() { hlive_pid "$(jget "$1" pid)" "$(jget "$1" pid_start)"; }
+hkill_pid() {   # $1 pid, $2 start time; signals only a verified caffeinate
+  hlive_pid "$1" "$2" || return 0
+  kill "$1" 2>/dev/null
+  for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$1" 2>/dev/null || return 0; sleep 0.2; done
+}
+hprune() {
+  local f
+  for f in "$HOLDD"/*.json; do [ -f "$f" ] || continue
+    hlive "$f" || { alog "hold: pruned $(jget "$f" owner) (process gone)"; rm -f "$f"; }
+  done
+}
+hcount() { local f n=0; for f in "$HOLDD"/*.json; do [ -f "$f" ] && n=$((n + 1)); done; echo $n; }
+hl() {   # run function "$@" under the holds lock (re-exec, so caffeinate never inherits the lock fd)
+  mkdir -p "$HOLDD"
+  if [ -n "$AWAKE_HOLD_LOCKED" ]; then "$@"; return; fi
+  AWAKE_HOLD_LOCKED=1 /usr/bin/lockf -k -t 30 "$HLOCK" "$0" _h "$@"
+  local rc=$?; [ $rc = 75 ] && { echo "awake: holds lock busy" >&2; rc=1; }; return $rc
+}
+hold_do() {   # owner secs display bound_pid
+  local owner=$1 secs=$2 disp=$3 bpid=$4 f oldpid oldst cpid st t unt args verb=start
+  hprune; f=$(hfile "$owner")
+  [ -f "$f" ] && hlive "$f" && { oldpid=$(jget "$f" pid); oldst=$(jget "$f" pid_start); verb=renew; }
+  args=(-i -s); [ "$disp" = 1 ] && args+=(-d); args+=(-t "$secs"); [ -n "$bpid" ] && args+=(-w "$bpid")
+  nohup caffeinate "${args[@]}" </dev/null >/dev/null 2>&1 &
+  cpid=$!; disown
+  for _ in 1 2 3 4 5 6 7 8 9 10; do st=$(hstart "$cpid"); [ -n "$st" ] && break; sleep 0.1; done
+  [ -n "$st" ] || { echo "awake: failed to start caffeinate" >&2; alog "hold: $owner failed to start"; return 1; }
+  t=$(hnow); unt=$((t + secs))
+  printf '{"owner":"%s","pid":%s,"pid_start":"%s","started":%s,"until":%s,"display":%s,"bound_pid":%s}\n' \
+    "$owner" "$cpid" "$st" "$t" "$unt" "$([ "$disp" = 1 ] && echo true || echo false)" "${bpid:-null}" > "$f.tmp.$$" \
+    && mv "$f.tmp.$$" "$f" || { echo "awake: cannot write $f" >&2; kill "$cpid" 2>/dev/null; rm -f "$f.tmp.$$"; return 1; }
+  [ -n "$oldpid" ] && [ "$oldpid" != "$cpid" ] && hkill_pid "$oldpid" "$oldst"   # new assertion exists first: no gap
+  alog "hold: $verb $owner ${secs}s${bpid:+ bound to pid $bpid}$([ "$disp" = 1 ] && echo ' display') (pid $cpid)"
+  echo "hold $owner until $(date -r "$unt" '+%F %T') (pid $cpid)"
+}
+release_do() {   # owner, or --all
+  local f n=0 o
+  hprune
+  if [ "$1" = --all ]; then
+    for f in "$HOLDD"/*.json; do [ -f "$f" ] || continue
+      o=$(jget "$f" owner); hkill_pid "$(jget "$f" pid)" "$(jget "$f" pid_start)"; rm -f "$f"; alog "hold: released $o"; n=$((n + 1))
+    done
+    echo "released $n hold$([ $n = 1 ] || echo s)"
+  else
+    f=$(hfile "$1")
+    if [ -f "$f" ]; then hkill_pid "$(jget "$f" pid)" "$(jget "$f" pid_start)"; rm -f "$f"; alog "hold: released $1"; echo "released $1"
+    else echo "no hold $1"; fi
+  fi
+}
+hleft() { local s=$1; [ $s -lt 0 ] && s=0
+  if [ $s -lt 60 ]; then echo "${s}s"; elif [ $s -lt 3600 ]; then echo "$((s / 60))m"; else printf '%dh%02dm' $((s / 3600)) $((s % 3600 / 60)); fi; }
+holds_do() {   # [--json]
+  local f first=1 t o p u s d b; hprune; t=$(hnow)
+  [ "$1" = --json ] && printf '['
+  for f in "$HOLDD"/*.json; do [ -f "$f" ] || continue
+    o=$(jget "$f" owner); p=$(jget "$f" pid); u=$(jget "$f" until); s=$(jget "$f" started)
+    d=$(jget "$f" display); b=$(jget "$f" bound_pid)
+    if [ "$1" = --json ]; then
+      [ $first = 1 ] || printf ','
+      printf '{"owner":"%s","until":%s,"pid":%s,"started":%s,"display":%s,"bound_pid":%s}' "$o" "$u" "$p" "$s" "$d" "$b"
+    else
+      echo "$o  until $(date -r "$u" '+%F %T')  left $(hleft $((u - t)))  pid $p$([ "$d" = true ] && echo '  [display]')$([ "$b" != null ] && echo "  [pid-bound $b]")"
+    fi
+    first=0
+  done
+  [ "$1" = --json ] && echo ']'
+  return 0
+}
+hstatus_do() { hprune; echo "holds: $(hcount)"; holds_do; }
+hstatus_json() { hprune; echo "{\"session\": {\"on\": $1, \"pid\": $2}, \"holds\": $(holds_do --json)}"; }   # $1 true|false, $2 pid|null
+hoff_msg() {   # after `off`: say which holds survive (H-3)
+  local f names= n=0; hprune
+  for f in "$HOLDD"/*.json; do [ -f "$f" ] || continue; n=$((n + 1)); names="$names${names:+, }$(jget "$f" owner)"; done
+  [ $n = 0 ] && return 0
+  alog "off: $n hold(s) left running: $names"
+  echo "$n hold$([ $n = 1 ] || echo s) still active ($names); they end by themselves or with \`awake release --all\`"
+}
+husage() { echo "awake: $1" >&2; echo "usage: awake hold --for DURATION --owner NAME [--pid PID] [--display] | release --owner NAME | --all | holds [--json]" >&2; exit 2; }
+hname_ok() { [[ $1 =~ ^[A-Za-z0-9._:-]{1,64}$ ]] || husage "bad owner name (use [A-Za-z0-9._:-], 1-64 chars)"; }
+hold_cli() {
+  local dur= owner= bpid= disp=0 secs max
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --display) disp=1; shift ;;
+      --for|--owner|--pid) [ $# -ge 2 ] || husage "$1 needs a value"
+        case "$1" in --for) dur=$2 ;; --owner) owner=$2 ;; --pid) bpid=$2 ;; esac; shift 2 ;;
+      --for=*) dur=${1#*=}; shift ;; --owner=*) owner=${1#*=}; shift ;; --pid=*) bpid=${1#*=}; shift ;;
+      *) husage "unknown argument: $1" ;;
+    esac
+  done
+  [ -n "$dur" ] || husage "--for DURATION is required"
+  [ -n "$owner" ] || husage "--owner NAME is required"
+  hname_ok "$owner"
+  secs=$(hdur "$dur") && [ "$secs" -gt 0 ] || husage "bad duration: $dur"
+  max=$(hdur "$hold_max") || max=43200
+  [ "$secs" -le "$max" ] || husage "duration $dur exceeds hold_max ($hold_max)"
+  if [ -n "$bpid" ]; then
+    [[ $bpid =~ ^[0-9]{1,9}$ ]] || husage "bad --pid: $bpid"
+    kill -0 "$bpid" 2>/dev/null || husage "--pid $bpid is not running"
+  fi
+  hl hold_do "$owner" "$secs" "$disp" "$bpid"
+}
+release_cli() {
+  local owner= all=
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --all) all=1; shift ;;
+      --owner) [ $# -ge 2 ] || husage "--owner needs a value"; owner=$2; shift 2 ;; --owner=*) owner=${1#*=}; shift ;;
+      *) husage "unknown argument: $1" ;;
+    esac
+  done
+  [ -n "$owner" ] && [ -n "$all" ] && husage "use --owner NAME or --all, not both"
+  [ -n "$owner$all" ] || husage "release needs --owner NAME or --all"
+  [ -n "$all" ] && { hl release_do --all; return; }
+  hname_ok "$owner"; hl release_do "$owner"
+}
+# --- holds end
 for a in "$@"; do case "$a" in --help|-h|help) help; exit 0 ;; esac; done
 [ -f "$CONFF" ] || cat > "$CONFF" <<'EOT'
 # awake config, sourced by bash. Uncomment to change a default; flags win over these. See `awake --help`.
@@ -337,10 +504,18 @@ for a in "$@"; do case "$a" in --help|-h|help) help; exit 0 ;; esac; done
 # lock=1           # 0 = leave the screen lock alone; no login password needed
 # saver=1          # 0 = leave the screen saver alone
 # dimlid=1         # 0 = leave brightness alone (1 = built-in display to 0 on lid close, 50% on open)
+# hold_max=12h     # longest `awake hold --for` accepted
 EOT
-hours=0; display=0; disablesleep=1; lock=1; saver=1; dimlid=1
+hours=0; display=0; disablesleep=1; lock=1; saver=1; dimlid=1; hold_max=12h
 . "$CONFF"
-cmd=${1:-status}; shift; PW=; DISP=; pos=()
+cmd=${1:-status}; shift
+case "$cmd" in   # holds: own flag parsing, never the session's (H-1, 4.5)
+  hold) hold_cli "$@"; exit $? ;;
+  release) release_cli "$@"; exit $? ;;
+  holds) case "$1" in ''|--json) ;; *) husage "unknown argument: $1" ;; esac; hl holds_do "$1"; exit $? ;;
+  _h) case "$1" in hold_do|release_do|holds_do|hstatus_do|hstatus_json|hoff_msg) "$@"; exit $? ;; *) exit 2 ;; esac ;;
+esac
+PW=; DISP=; pos=()
 [ "$display" = 1 ] && DISP=1
 while [ $# -gt 0 ]; do
   case "$1" in --display) DISP=1; shift ;; --noroot|--allowlidsleep) disablesleep=0; shift ;; --password) PW=$2; shift 2 ;; --password=*) PW=${1#*=}; shift ;; *) pos+=("$1"); shift ;; esac
@@ -407,17 +582,22 @@ case "$cmd" in
     if [ -f "$PREVF" ]; then   # supervisor gone without restoring (crash/reboot)
       getpw "to restore screen lock"; restore
     fi
-    rm -f "$PIDF"; echo "awake off; $(lockstate | sed 's/^[^ ]* [^ ]* //'); screen saver idleTime $(ssread); SleepDisabled $(sleepread)" ;;
+    rm -f "$PIDF"; echo "awake off; $(lockstate | sed 's/^[^ ]* [^ ]* //'); screen saver idleTime $(ssread); SleepDisabled $(sleepread)"
+    if [[ " ${pos[*]} " == *" --all "* ]]; then hl release_do --all; else hl hoff_msg; fi ;;   # H-3: holds survive plain off
   sudoers)   # rule for /etc/sudoers.d/awake: `on` then never prompts; install steps in --help
     echo "$USER ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1" ;;
   setpw)   # store login password in keychain (prompted by `security`)
     security add-generic-password -U -s awake -a "$USER" -w && echo "stored in keychain item 'awake'" ;;
   status)
+    if [[ " ${pos[*]} " == *" --json "* ]]; then   # no sysadminctl/defaults here: programs call this
+      if running; then hl hstatus_json true "$(cat "$PIDF")"; else hl hstatus_json false null; fi; exit $?
+    fi
     running && echo "awake: ON (pid $(cat "$PIDF"))" || echo "awake: off"
     running && on_battery && warn_battery "$([ -f "$SLF" ] && echo 1)"
     lockstate | sed 's/^[^ ]* [^ ]* [^ ]* //'
     echo "screen saver idleTime: $(ssread)$([ -f "$SSF" ] && echo " (saved: $(cat "$SSF"))")"
     echo "SleepDisabled: $(sleepread)$([ -f "$SLF" ] && echo " (saved: $(cat "$SLF"))")"
-    pmset -g assertions | grep -E 'PreventUserIdleSystemSleep +[0-9]' ;;
-  *) echo "usage: awake on [hours] [--display] [--noroot|--allowlidsleep] [--password PW] | off | setpw | status | sudoers | --help"; exit 1 ;;
+    pmset -g assertions | grep -E 'PreventUserIdleSystemSleep +[0-9]'
+    hl hstatus_do ;;
+  *) echo "usage: awake on [hours] [--display] [--noroot|--allowlidsleep] [--password PW] | off [--all] | setpw | status [--json] | sudoers | hold | release | holds | --help"; exit 1 ;;
 esac

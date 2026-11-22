@@ -48,6 +48,31 @@ sudo install -m 440 -o root -g wheel /tmp/awake.sudoers /etc/sudoers.d/awake
 
 Any process running as you can then toggle `disablesleep`, for example to keep the Mac awake with the lid shut, but nothing else: no root shell and no other `pmset` settings. Remove it with `sudo rm /etc/sudoers.d/awake`.
 
+## Holds (for programs)
+
+A hold keeps the Mac from idle-sleeping while a program runs. It is for jobs and other non-owner callers: it needs no password, sudo or Keychain, and it never touches the owner's session (lock, screen saver, `disablesleep`, `~/.awake.pid`).
+
+```sh
+awake hold --for 45m --owner jobq:j-123 [--pid PID] [--display]   # renews if the owner name exists
+awake release --owner jobq:j-123        # idempotent; `--all` ends every hold
+awake holds [--json]
+awake status [--json]                   # first line unchanged, then `holds: N` and the hold lines
+awake off [--all]                       # off ends the session only; holds survive unless --all
+```
+
+- `--for` takes `90s`, `45m`, `2h` or seconds, is required, and is capped by `hold_max` (default `12h`; exit 2 if more). `--owner` is `[A-Za-z0-9._:-]{1,64}`.
+- Each hold is one detached `caffeinate -i -s [-d] -t SECONDS [-w PID]`, so it expires by itself even if `awake` is gone. `--pid` also ends it when that process exits. `--display` also keeps the display on.
+- State is in `~/.awake.holds/NAME.json`, serialised with `lockf`. Only a recorded pid with a matching start time and a `caffeinate -i -s` command line is ever signalled. Nothing is killed by name.
+- Exit codes: 0 ok, 1 could not start caffeinate or write state, 2 usage.
+- A hold does not set `disablesleep`: closing the lid can still sleep the Mac.
+
+| | Owner session (`awake on`) | Hold (`awake hold`) |
+|---|---|---|
+| Purpose | Mac awake and unlocked | a job needs the Mac not to sleep |
+| Effects | caffeinate, lock off, saver off, `disablesleep 1`, lid dimming | caffeinate `-i -s` (+`-d`) only |
+| Needs | login password, sudo | nothing |
+| Ends by | `awake off`, its timer | its timer, `release`, `--pid` exit |
+
 ## Config
 
 `~/.awake.conf` is created on first run with every setting commented out. It's sourced by bash, and flags win over it.
