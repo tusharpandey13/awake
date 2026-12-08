@@ -25,6 +25,7 @@ E
 cat > "$S/sudo" <<'E'
 #!/bin/bash
 echo "sudo $*" >> "$ST/sudo.log"
+[ -n "$AWAKE_CANARY" ] && echo "leaked env: $*" >> "$ST/leak.log"
 [ -f "$ST/sudofail" ] && exit 1
 bg=
 while :; do case "$1" in -v) exit 0 ;; -n) shift ;; -k) [ -f "$ST/nopw" ] || exit 1; shift ;; -b) bg=1; shift ;; *) break ;; esac; done
@@ -45,6 +46,8 @@ E
 printf '#!/bin/bash\necho "security $*" >> "$ST/calls.log"\n[ "$1" = find-generic-password ] && [ -f "$ST/kc" ] && exec cat "$ST/kc"\nexit 1\n' > "$S/security"
 printf '#!/bin/bash\n[ "$1" = -cf ] && grep -q "NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1$" "$2"\n' > "$S/visudo"
 export AWAKE_SUDOERS=$T/sudoers.awake
+export AWAKE_CANARY=1   # stands for __CF_USER_TEXT_ENCODING & co: must not reach sudo pmset
+export AWAKE_SUDO_ENV="PATH=$S:$PATH ST=$ST HOME=$HOME"   # awake runs sudo under env -i
 cat > "$S/caffeinate" <<'E'
 #!/bin/bash
 # stub: logs argv, lives -t seconds (default 300), ends early when the -w pid exits; shows up in ps as "caffeinate ARGS"
@@ -158,6 +161,7 @@ ok "stale keychain pw: asks again, saves new" 'echo "$out" | grep -q "keychain p
 rm -f "$ST/kc" "$ST/goodpw"
 reset; rm -f "$ST/calls.log"; "$A" on 1 --password pw >/dev/null; "$A" off >/dev/null
 ok "--password: not saved"          '! grep -q add-generic $ST/calls.log'
+ok "pmset via sudo gets no inherited env" '! grep -qE "^leaked env: (-k )?(-n )?pmset" $ST/leak.log 2>/dev/null && grep -q "sudo -n pmset -a disablesleep 1" $ST/sudo.log' 
 ok "sudoers rule printed"          '"$A" sudoers | grep -q "NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"'
 
 reset; touch "$ST/batt"; SECONDS=0; out=$("$A" on 1 --password pw 2>&1)

@@ -121,6 +121,9 @@ DESIGN
              whatever killed it. Without the rule, sudo is only used while
              you are here: `on` asks for sudo and starts the same guard as
              root (`sudo -b`). No password is kept either way.
+             Every `sudo pmset` runs under `env -i`, so sudo passes none of
+             your variables; an approval layer that exempts exactly these
+             commands (sesame) then lets them through without asking.
     Lock:   `sysadminctl -screenLock off -password -`
              The lock is the "require password after screen saver / display
              off" delay. macOS only changes it if given the user's login
@@ -313,16 +316,21 @@ ssrestore() {
     *) defaults -currentHost write com.apple.screensaver idleTime -int "$prev" ;; esac
   rm -f "$SSF"; alog "saver: restored idleTime to $prev (reads $(ssread))"
 }
+# pmset as root with an empty environment: sudo then passes nothing of yours (macOS keeps __CF_USER_TEXT_ENCODING,
+# SSH_AUTH_SOCK, EDITOR...), so an approval layer that exempts the exact command (sesame) sees a plain run and does
+# not ask. AWAKE_SUDO_ENV: tests only (stub PATH and state dir).
+SUDOENV="PATH=/usr/bin:/bin:/usr/sbin:/sbin ${AWAKE_SUDO_ENV:-}"
+pmsetroot() { env -i $SUDOENV sudo "$@"; }   # $SUDOENV unquoted: NAME=value words
 sleepread() { pmset -g | awk '/SleepDisabled/ { print $2; f=1 } END { if (!f) print 0 }'; }
 # needs a live sudo timestamp (sudo -v). Record only after success, keeping the original after an unclean death
 sleepoff() {
   local prev; prev=$(cat "$SLF" 2>/dev/null) || prev=$(sleepread)
-  sudo -n pmset -a disablesleep 1 || return 1
+  pmsetroot -n pmset -a disablesleep 1 || return 1
   echo "$prev" > "$SLF"; alog "sleep: disablesleep $prev -> $(sleepread)"
 }
 # sudoers rule from `awake sudoers` installed? Rewrite the current value (a no-op) with -k, which ignores a
 # cached sudo login, and -n. Not `sudo -l`: that only says the command is allowed, not that it needs no password.
-nopw() { sudo -k -n pmset -a disablesleep "$(sleepread)" >/dev/null 2>&1; }
+nopw() { pmsetroot -k -n pmset -a disablesleep "$(sleepread)" >/dev/null 2>&1; }
 sudoersrule() { echo "$USER ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"; }
 # sudo is fresh (sudo -v just ran): install the rule so later `on`/`off` never ask for sudo. visudo checks it first.
 sudoersinstall() {
@@ -337,15 +345,15 @@ sudoersinstall() {
 sleepguard() {
   local body='trap "" HUP
     while kill -0 "$1" 2>/dev/null; do sleep 2; done
-    sudo -n pmset -a disablesleep "$2" && rm -f "$3" && echo "$(date "+%F %T") [$$] guard: restored disablesleep to $2" >> "$4"'
-  local a=(awake-guard "$1" "$(cat "$SLF")" "$SLF" "$LOGF")
+    env -i $5 sudo -n pmset -a disablesleep "$2" && rm -f "$3" && echo "$(date "+%F %T") [$$] guard: restored disablesleep to $2" >> "$4"'
+  local a=(awake-guard "$1" "$(cat "$SLF")" "$SLF" "$LOGF" "$SUDOENV")
   if [ "$NOPW" = 1 ]; then nohup /bin/sh -c "$body" "${a[@]}" </dev/null >/dev/null 2>&1 & disown
   else sudo -n -b /bin/sh -c "$body" "${a[@]}" </dev/null >/dev/null 2>&1; fi \
     || { echo "warning: sleep guard not started; disablesleep stays 1 until \`awake off\`" >&2; alog "sleep: guard failed"; }
 }
 sleeprestore() {   # interactive path for `off`, when the guard is gone
   local prev; prev=$(cat "$SLF" 2>/dev/null) || return 0
-  if sudo pmset -a disablesleep "$prev"; then rm -f "$SLF"; alog "sleep: restored disablesleep to $prev"
+  if pmsetroot pmset -a disablesleep "$prev"; then rm -f "$SLF"; alog "sleep: restored disablesleep to $prev"
   else echo "failed to restore disablesleep to $prev; run \`awake off\` again" >&2; alog "sleep: restore failed"; fi
 }
 brightok() {   # (re)build the helper if missing or older than its source; needs swiftc (Xcode CLT)
