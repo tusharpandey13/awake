@@ -34,6 +34,7 @@ E
 cat > "$S/sysadminctl" <<'E'
 #!/bin/bash
 echo "sysadminctl $*" >> "$ST/calls.log"
+[ "$2" != status ] && [ -f "$ST/goodpw" ] && [ "$(cat)" != "$(cat "$ST/goodpw")" ] && exit 1   # wrong login password
 case "$2" in status) cat "$ST/lock" ;; off) echo "screenLock is off" > "$ST/lock" ;; *) echo "screenLock delay is $2 seconds" > "$ST/lock" ;; esac
 E
 cat > "$S/defaults" <<'E'
@@ -41,7 +42,9 @@ cat > "$S/defaults" <<'E'
 echo "defaults $*" >> "$ST/calls.log"
 case "$3" in read) cat "$ST/ss" 2>/dev/null || exit 1 ;; write) echo "$7" > "$ST/ss" ;; delete) rm -f "$ST/ss" ;; esac
 E
-printf '#!/bin/bash\necho "security $*" >> "$ST/calls.log"\nexit 1\n' > "$S/security"
+printf '#!/bin/bash\necho "security $*" >> "$ST/calls.log"\n[ "$1" = find-generic-password ] && [ -f "$ST/kc" ] && exec cat "$ST/kc"\nexit 1\n' > "$S/security"
+printf '#!/bin/bash\n[ "$1" = -cf ] && grep -q "NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1$" "$2"\n' > "$S/visudo"
+export AWAKE_SUDOERS=$T/sudoers.awake
 cat > "$S/caffeinate" <<'E'
 #!/bin/bash
 # stub: logs argv, lives -t seconds (default 300), ends early when the -w pid exits; shows up in ps as "caffeinate ARGS"
@@ -67,7 +70,7 @@ cafkids() { local k; for k in $(pgrep -P "$1"); do ps -o command= -p "$k" | grep
 ok() { if eval "$2"; then echo "ok   $1"; pass=$((pass+1)); else echo "FAIL $1 [$2]"; fail=$((fail+1)); fi; }
 sd() { cat "$ST/sd"; }
 waitgone() { for _ in {1..20}; do [ -f "$HOME/.awake.disablesleep" ] || return 0; sleep .5; done; }
-reset() { "$A" off --all --password pw >/dev/null 2>&1; rm -f "$ST/calls.log" "$ST/sudo.log" "$ST/sudofail" "$HOME/.awake.conf" "$ST/caf.log" "$ST/bright.log" "$ST/batt" "$ST/nopw"; echo No > "$ST/lid"; echo "${1:-0}" > "$ST/sd"; }
+reset() { "$A" off --all --password pw >/dev/null 2>&1; rm -f "$ST/calls.log" "$ST/sudo.log" "$ST/sudofail" "$HOME/.awake.conf" "$ST/caf.log" "$ST/bright.log" "$ST/batt" "$ST/nopw" "$AWAKE_SUDOERS"; echo No > "$ST/lid"; echo "${1:-0}" > "$ST/sd"; }
 
 "$A" status >/dev/null
 ok "config created, all commented" '[ -f $HOME/.awake.conf ] && ! grep -qE "^[a-z]" $HOME/.awake.conf'
@@ -142,10 +145,23 @@ reset; touch "$ST/nopw"; "$A" on 1 --password pw >/dev/null
 ok "sudoers rule: no sudo -v, no root guard" '! grep -qE "sudo (-v|.*-b)" $ST/sudo.log && [ "$(sd)" = 1 ]'
 "$A" off >/dev/null
 ok "sudoers rule: guard as you restores" '[ "$(sd)" = 0 ] && [ ! -f $HOME/.awake.disablesleep ]'
+reset; out=$("$A" on 1 --password pw 2>&1); "$A" off >/dev/null
+ok "first sudo: rule installed, mode 440" '[ "$(stat -c %a $AWAKE_SUDOERS 2>/dev/null || stat -f %Lp $AWAKE_SUDOERS)" = 440 ] && grep -q NOPASSWD $AWAKE_SUDOERS && echo "$out" | grep -q "installed $AWAKE_SUDOERS"'
+ok "on prints 2 lines (install + on)" '[ $(grep -c . <<<"$out") = 2 ] && echo "$out" | tail -1 | grep -qx "awake on for 1h"'
+reset; echo sudoers=0 > "$HOME/.awake.conf"; "$A" on 1 --password pw >/dev/null; "$A" off >/dev/null
+ok "config sudoers=0: not installed" '[ ! -e $AWAKE_SUDOERS ]'
+reset; rm -f "$ST/calls.log"; "$A" on 1 <<<pw >/dev/null; "$A" off --password pw >/dev/null
+ok "typed password saved to keychain" 'grep -q "^security add-generic-password -U -s awake -a $USER -w pw$" $ST/calls.log'
+reset; echo old > "$ST/kc"; echo new > "$ST/goodpw"; rm -f "$ST/calls.log"; out=$("$A" on 1 <<<new 2>&1)
+ok "stale keychain pw: asks again, saves new" 'echo "$out" | grep -q "keychain password rejected" && grep -q off $ST/lock && grep -q "add-generic-password .* -w new$" $ST/calls.log'
+"$A" off >/dev/null
+rm -f "$ST/kc" "$ST/goodpw"
+reset; rm -f "$ST/calls.log"; "$A" on 1 --password pw >/dev/null; "$A" off >/dev/null
+ok "--password: not saved"          '! grep -q add-generic $ST/calls.log'
 ok "sudoers rule printed"          '"$A" sudoers | grep -q "NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"'
 
 reset; touch "$ST/batt"; SECONDS=0; out=$("$A" on 1 --password pw 2>&1)
-ok "battery: loud warning"         'echo "$out" | grep -q "ON BATTERY"'
+ok "battery: one-line warning"     'echo "$out" | grep -q "ON BATTERY" && [ $(grep -c BATTERY <<<"$out") = 1 ] && ! grep -q "Ctrl-C" <<<"$out"'
 ok "battery: no pause"             '[ $SECONDS -lt 2 ]'
 "$A" off >/dev/null
 

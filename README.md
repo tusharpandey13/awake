@@ -25,20 +25,19 @@ awake on --display  # keep the display on too
 awake on --noroot   # no sudo; closing the lid sleeps as usual
 awake status
 awake off
-awake setpw         # optional: store your login password in the keychain
 ```
 
-`awake on` asks for sudo and for your login password. macOS only changes the screen-lock delay when given the login password; `awake setpw` saves retyping it. `awake --help` has the full manual, including edge cases.
+The first `awake on` asks for sudo and for your login password, once each. macOS only changes the screen-lock delay when given the login password, so awake saves it in the login keychain (item `awake`) once it works. Any process running as you can read that item; remove it with `security delete-generic-password -s awake`. With sudo, awake installs the sudoers rule below. After that, `awake on` asks nothing and prints one line. `awake --help` has the full manual, including edge cases.
 
 | Flag | Effect |
 |---|---|
 | `--display` | Also keep the display on |
 | `--noroot`, `--allowlidsleep` | Synonyms: don't run `sudo pmset -a disablesleep 1` |
-| `--password PW` | Use this login password. It's visible in `ps` and shell history, so prefer `setpw` |
+| `--password PW` | Use this login password (not saved). It's visible in `ps` and shell history |
 
-### Skip the sudo prompt (optional)
+### The sudoers rule
 
-`awake on` asks for sudo (Touch ID or password) to change `disablesleep`. To skip it, install a sudoers rule that allows only `pmset -a disablesleep 0` and `pmset -a disablesleep 1` without a password:
+`awake on` needs root for `disablesleep`. The first time it asks for sudo, it installs `/etc/sudoers.d/awake` (checked with `visudo`), a rule that allows only `pmset -a disablesleep 0` and `pmset -a disablesleep 1` without a password. Set `sudoers=0` in the config to skip that. To install it by hand:
 
 ```sh
 awake sudoers > /tmp/awake.sudoers &&
@@ -85,6 +84,7 @@ awake off [--all]                       # off ends the session only; holds survi
 | `lock` | `1` | `0` leaves the screen lock alone; no login password needed |
 | `saver` | `1` | `0` leaves the screen saver alone |
 | `dimlid` | `1` | `0` leaves brightness alone; `1` sets the built-in display to 0 when the lid closes and 50% when it opens |
+| `sudoers` | `1` | `0` does not install `/etc/sudoers.d/awake` at the first sudo |
 
 ## How it works
 
@@ -92,7 +92,7 @@ awake off [--all]                       # off ends the session only; holds survi
 |---|---|---|
 | Idle sleep | `caffeinate -i -s`, restarted by the supervisor if something else kills it | Ends with the supervisor |
 | Lid-close sleep | `sudo pmset -a disablesleep 1` | A guard process, when the supervisor exits |
-| Screen lock | `sysadminctl -screenLock off` | The supervisor, using the password it holds in memory only |
+| Screen lock | `sysadminctl -screenLock off`, with the login password from the keychain item `awake` | The supervisor, using the password it holds in memory |
 | Screen saver | `defaults -currentHost write com.apple.screensaver idleTime -int 0` | The supervisor |
 | Backlight with lid closed | The supervisor polls `ioreg` for the lid every 2s and sets brightness through `brightness.swift` (private DisplayServices API), built to `~/.awake.bright` with `swiftc` on first use | Set to 50% if awake ends with the lid closed |
 

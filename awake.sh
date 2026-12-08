@@ -53,11 +53,15 @@ COMMANDS
         currently preventing idle system sleep (from any process, not only awake).
     setpw
         Store your login password in the login keychain (item "awake",
-        account $USER). `security` prompts for it without echo.
+        account $USER). `security` prompts for it without echo. Rarely
+        needed: a password typed at `on` is saved there once it works.
+        Any process running as you can read it; remove with
+        `security delete-generic-password -s awake`.
     sudoers
         Print a sudoers rule that lets you run exactly `pmset -a disablesleep
         0` and `... 1` as root without a password, so `on` never prompts
-        (no Touch ID sheet). Install it, validated, with:
+        (no Touch ID sheet). The first `on` that asks for sudo installs it
+        itself (validated by visudo; config sudoers=0 turns that off). By hand:
           awake sudoers > /tmp/awake.sudoers &&
           sudo visudo -cf /tmp/awake.sudoers &&
           sudo install -m 440 -o root -g wheel /tmp/awake.sudoers /etc/sudoers.d/awake
@@ -91,11 +95,14 @@ CONFIG
         dimlid=1        0 = leave the built-in display brightness alone
                         (1: 0 when the lid closes, 50% when it opens)
         hold_max=12h    longest `awake hold --for` accepted
+        sudoers=1       0 = do not install /etc/sudoers.d/awake at the first sudo
 
 PASSWORD SOURCES (first match wins)
     1. --password flag
     2. keychain item "awake" (security find-generic-password -s awake)
-    3. interactive prompt (no echo)
+    3. interactive prompt (no echo); saved to the keychain item once
+       sysadminctl accepts it, so it is asked only once. A keychain
+       password that stops working (password changed) prompts again.
     Needed on `on` (to disable the lock) and again to restore it if the
     background supervisor is gone when you run `off`.
 
@@ -130,7 +137,7 @@ DESIGN
 
 HOW IT WORKS
     on:   unless the sudoers rule is installed, authenticate sudo (abort if
-          that fails; nothing changed yet) ->
+          that fails; nothing changed yet) and install the rule ->
           read password -> record current lock delay in ~/.awake.lockdelay
           -> set lock off -> verify the delay no longer reads as a number
           (else abort and discard the record) -> record screen saver
@@ -273,26 +280,22 @@ SEE ALSO
 EOT
 }
 on_battery() { pmset -g batt | head -1 | grep -q "Battery Power"; }
-warn_battery() {   # $1 = 1 if disablesleep is (going to be) in effect
+warn_battery() {   # $1 = 1 if disablesleep is (going to be) in effect; one line, the caller goes on
   local pct; pct=$(pmset -g batt | grep -oE '[0-9]+%' | head -1)
-  printf '\a\a\a\033[1;97;41m\n'
-  echo "  !!!  ON BATTERY (${pct:-?})  !!!  "
-  echo "  awake will drain the battery and the Mac will NOT lock.  "
-  if [ "$1" = 1 ]; then
-    echo "  Closing the lid will NOT sleep it: do not put it in a bag.  "
-    echo "  Low battery and thermal sleep still apply. Plug in, or Ctrl-C now.  "
-  else
-    echo "  Only idle sleep is blocked (-s is AC-only); lid close, low battery  "
-    echo "  and thermal sleep still apply. Plug in, or Ctrl-C now.  "
-  fi
-  printf '\033[0m\n'
+  printf '\033[1;97;41m ON BATTERY (%s) \033[0m %s\n' "${pct:-?}" \
+    "$([ "$1" = 1 ] && echo 'lid close will not sleep: do not bag it' || echo 'drains the battery')"
 } >&2
 running() { [ -f "$PIDF" ] && ps -p "$(cat "$PIDF")" -o command= 2>/dev/null | grep -qE 'awake(\.sh)? _run'; }
 # password: --password flag > keychain item "awake" (store with `awake setpw`) > prompt
+# PWSRC says where it came from: a typed one that works is saved to the keychain (pwsave), so it is asked once.
 getpw() {
-  [ -n "$PW" ] && return
-  PW=$(security find-generic-password -s awake -a "$USER" -w 2>/dev/null) && [ -n "$PW" ] && return
-  read -rsp "login password ($1): " PW; echo
+  [ -n "$PW" ] && { PWSRC=${PWSRC:-flag}; return; }
+  [ "$PWSRC" = stale ] || { PW=$(security find-generic-password -s awake -a "$USER" -w 2>/dev/null) && [ -n "$PW" ] && { PWSRC=keychain; return; }; }
+  read -rsp "login password ($1; saved to keychain): " PW; echo; PWSRC=prompt
+}
+pwsave() {   # brief argv exposure only to processes running as you, which can read the item anyway
+  [ "$PWSRC" = prompt ] || return 0
+  security add-generic-password -U -s awake -a "$USER" -w "$PW" >/dev/null 2>&1 && alog "pw: saved to keychain item awake"
 }
 lockset() { sysadminctl -screenLock "$1" -password - <<<"$PW" 2>&1; }  # needs $PW
 lockstate() { sysadminctl -screenLock status 2>&1; }
@@ -320,6 +323,15 @@ sleepoff() {
 # sudoers rule from `awake sudoers` installed? Rewrite the current value (a no-op) with -k, which ignores a
 # cached sudo login, and -n. Not `sudo -l`: that only says the command is allowed, not that it needs no password.
 nopw() { sudo -k -n pmset -a disablesleep "$(sleepread)" >/dev/null 2>&1; }
+sudoersrule() { echo "$USER ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"; }
+# sudo is fresh (sudo -v just ran): install the rule so later `on`/`off` never ask for sudo. visudo checks it first.
+sudoersinstall() {
+  local t; t=$(mktemp) || return 0; sudoersrule > "$t"
+  if sudo -n visudo -cf "$t" >/dev/null 2>&1 && sudo -n install -m 440 "$t" "$SUDOERSF" 2>/dev/null; then
+    echo "installed $SUDOERSF: awake will not ask for sudo again"; alog "sudoers: installed $SUDOERSF"
+  else alog "sudoers: install failed"; fi
+  rm -f "$t"
+}
 # guard: restores when pid $1 is gone. kill -0 not `running`: the pid has not exec'd `awake _run` yet.
 # Runs as you if the sudoers rule allows pmset without a password, else as root (sudo -b) while sudo is fresh.
 sleepguard() {
@@ -505,8 +517,10 @@ for a in "$@"; do case "$a" in --help|-h|help) help; exit 0 ;; esac; done
 # saver=1          # 0 = leave the screen saver alone
 # dimlid=1         # 0 = leave brightness alone (1 = built-in display to 0 on lid close, 50% on open)
 # hold_max=12h     # longest `awake hold --for` accepted
+# sudoers=1        # 0 = do not install /etc/sudoers.d/awake the first time `on` asks for sudo
 EOT
-hours=0; display=0; disablesleep=1; lock=1; saver=1; dimlid=1; hold_max=12h
+hours=0; display=0; disablesleep=1; lock=1; saver=1; dimlid=1; hold_max=12h; sudoers=1
+SUDOERSF=${AWAKE_SUDOERS:-/etc/sudoers.d/awake}   # AWAKE_SUDOERS: tests only
 . "$CONFF"
 cmd=${1:-status}; shift
 case "$cmd" in   # holds: own flag parsing, never the session's (H-1, 4.5)
@@ -527,7 +541,10 @@ case "$cmd" in
     h=${2:-$hours}
     on_battery && warn_battery "$disablesleep"
     if [ "$disablesleep" = 1 ]; then   # authenticate while someone is here, before anything changes
-      if nopw; then NOPW=1; else sudo -v || { echo "sudo failed, nothing changed (--noroot skips disablesleep)"; alog "on: sudo failed"; exit 1; }; fi
+      if nopw; then NOPW=1; else
+        sudo -v || { echo "sudo failed, nothing changed (--noroot skips disablesleep)"; alog "on: sudo failed"; exit 1; }
+        [ "$sudoers" = 1 ] && sudoersinstall
+      fi
     elif [ -f "$SLF" ]; then
       echo "warning: disablesleep still set by a previous run; \`awake off\` restores it" >&2
     fi
@@ -539,9 +556,13 @@ case "$cmd" in
         [ -s "$PREVF" ] || echo 300 > "$PREVF"
       fi
       lockset off >/dev/null
+      if [ "$PWSRC" = keychain ] && lockstate | grep -qE 'delay is [0-9]+ seconds|immediate'; then
+        echo "keychain password rejected (changed?)"; PW=; PWSRC=stale; getpw "to disable screen lock"; lockset off >/dev/null
+      fi
       if lockstate | grep -qE 'delay is [0-9]+ seconds|immediate'; then
         echo "failed to disable lock (wrong password?): $(lockstate)"; rm -f "$PREVF"; alog "on: failed to disable lock"; exit 1
       fi
+      pwsave
     elif [ -f "$PREVF" ]; then   # supervisor must still be able to restore a previous run's lock
       getpw "to restore screen lock"
     fi
@@ -553,7 +574,7 @@ case "$cmd" in
     pid=$!; echo $pid > "$PIDF"; disown
     [ "$disablesleep" = 1 ] && sleepguard "$pid"
     alog "on: ${h}h${DISP:+ --display}, lock=$lock saver=$saver disablesleep=$disablesleep, supervisor pid $pid"
-    echo "awake on ($([ "$h" = 0 ] && echo until off || echo "${h}h")), lock=$lock saver=$saver disablesleep=$disablesleep${DISP:+, display kept on}, pid $pid" ;;
+    echo "awake on $([ "$h" = 0 ] && echo 'until `awake off`' || echo "for ${h}h")${DISP:+, display kept on}" ;;
   _run)   # supervisor: password on stdin
     # The supervisor owns the deadline, not caffeinate: if something else kills caffeinate (`killall caffeinate`),
     # it is restarted for the remaining time instead of ending awake. Only `off` (TERM) or the deadline end it.
@@ -585,7 +606,7 @@ case "$cmd" in
     rm -f "$PIDF"; echo "awake off; $(lockstate | sed 's/^[^ ]* [^ ]* //'); screen saver idleTime $(ssread); SleepDisabled $(sleepread)"
     if [[ " ${pos[*]} " == *" --all "* ]]; then hl release_do --all; else hl hoff_msg; fi ;;   # H-3: holds survive plain off
   sudoers)   # rule for /etc/sudoers.d/awake: `on` then never prompts; install steps in --help
-    echo "$USER ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1" ;;
+    sudoersrule ;;
   setpw)   # store login password in keychain (prompted by `security`)
     security add-generic-password -U -s awake -a "$USER" -w && echo "stored in keychain item 'awake'" ;;
   status)
